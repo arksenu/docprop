@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -487,6 +488,111 @@ class LinkTests(unittest.TestCase):
             [item] = json.loads(out)["links"]["items"]
             self.assertEqual(item["baseline"]["commit"], c0)
             self.assertEqual(item["passages"][0]["matched"], ["costs $20 per month"])
+
+
+class SectionMirrorCostTests(unittest.TestCase):
+    """``check`` must grow with the documents, not with quotes times file size.
+
+    The GitHub Action runs ``docprop.py check`` on the checked-out pull request.
+    Quoting every short section of one Markdown file into another file, or into
+    disjoint sections of the same file, is a supported mirror config. Doing a
+    full parse and copy of those files for every quote — including quotes that
+    already match and quotes that differ, and once more per section while
+    looking for overlap — makes the check quadratic. A few thousand sections
+    then run until the workflow timeout.
+
+    A fix may index each file once, skip the boundary rebuild when the bodies
+    already match, or refuse an oversized mirror set before that work. These
+    tests accept either a finished review or a fast rejection. They fail when
+    doubling the number of already-matching quotes multiplies the check time by
+    four. ``sync`` repeats per-section parsing as well, but the action does not
+    run it, so these tests cover ``check`` only.
+    """
+
+    def test_cross_file_quotes_that_already_match_stay_subquadratic(self) -> None:
+        self._assert_subquadratic(same_file=False, matching=True)
+
+    def test_cross_file_quotes_that_differ_stay_subquadratic(self) -> None:
+        self._assert_subquadratic(same_file=False, matching=False)
+
+    def test_same_file_disjoint_quotes_that_already_match_stay_subquadratic(self) -> None:
+        self._assert_subquadratic(same_file=True, matching=True)
+
+    def test_same_file_disjoint_quotes_that_differ_stay_subquadratic(self) -> None:
+        self._assert_subquadratic(same_file=True, matching=False)
+
+    def _assert_subquadratic(self, same_file: bool, matching: bool) -> None:
+        # One small check loads the Markdown parser. It is not part of the ratio:
+        # a cold import would inflate only the first measurement and hide the
+        # quadratic growth.
+        self._check(4, same_file, matching)
+        smaller, larger = 96, 192
+        small_time = self._check(smaller, same_file, matching)
+        large_time = self._check(larger, same_file, matching)
+        growth = large_time / small_time
+        kind = "already-matching" if matching else "drifted"
+        self.assertLess(
+            growth, 3,
+            f"doubling {kind} section quotes multiplied check time by {growth:.2f} "
+            f"({small_time:.3f}s for {smaller}, {large_time:.3f}s for {larger})")
+
+    def _check(self, count: int, same_file: bool, matching: bool) -> float:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            self._write_quotes(repo, count, same_file, matching)
+            before = self._snapshot(repo)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            started = time.perf_counter()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = docprop.main(["check", "--repo", str(repo), "--format", "json"])
+            elapsed = time.perf_counter() - started
+            self.assertEqual(self._snapshot(repo), before)
+            expected = docprop.EXIT_CLEAN if matching else docprop.EXIT_FINDINGS
+            if code == expected:
+                report = json.loads(stdout.getvalue())
+                states = [item["state"] for item in report["mirrors"]]
+                wanted = "IN_SYNC" if matching else "DRIFTED"
+                self.assertEqual(len(states), count)
+                self.assertTrue(all(state == wanted for state in states), states)
+                self.assertEqual(report["needs_review"], not matching)
+            elif code == docprop.EXIT_ERROR:
+                self.assertNotEqual(stderr.getvalue().strip(), "")
+            else:
+                self.fail(f"check of {count} section quotes exited {code}: "
+                          f"{stderr.getvalue() or stdout.getvalue()[:500]}")
+            return elapsed
+
+    def _write_quotes(self, repo: Path, count: int, same_file: bool, matching: bool) -> None:
+        mirrors: list[str] = []
+        if same_file:
+            parts: list[str] = []
+            for index in range(count):
+                copied = f"Shared body {index}." if matching else f"Copied body {index}."
+                parts.append(f"## Source {index} {{#s{index}}}\n\nShared body {index}.\n\n")
+                parts.append(f"## Copy {index} {{#c{index}}}\n\n{copied}\n\n")
+                mirrors.append(self._mirror("document.md", "document.md", f"s{index}", f"c{index}"))
+            (repo / "document.md").write_text("".join(parts), encoding="utf-8")
+        else:
+            source: list[str] = []
+            copy: list[str] = []
+            for index in range(count):
+                copied = f"Shared body {index}." if matching else f"Copied body {index}."
+                source.append(f"## Source {index} {{#s{index}}}\n\nShared body {index}.\n\n")
+                copy.append(f"## Copy {index} {{#c{index}}}\n\n{copied}\n\n")
+                mirrors.append(self._mirror("source.md", "copy.md", f"s{index}", f"c{index}"))
+            (repo / "source.md").write_text("".join(source), encoding="utf-8")
+            (repo / "copy.md").write_text("".join(copy), encoding="utf-8")
+        (repo / ".docprop.toml").write_text("".join(mirrors), encoding="utf-8")
+
+    @staticmethod
+    def _mirror(canonical: str, copy: str, canonical_section: str, copy_section: str) -> str:
+        return (f'[[mirror]]\ncanonical = "{canonical}"\ncopy = "{copy}"\n'
+                f'canonical_section = "{canonical_section}"\ncopy_section = "{copy_section}"\n')
+
+    @staticmethod
+    def _snapshot(repo: Path) -> dict[str, bytes]:
+        return {path.relative_to(repo).as_posix(): path.read_bytes()
+                for path in sorted(repo.rglob("*")) if path.is_file()}
 
 
 if __name__ == "__main__":
