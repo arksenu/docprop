@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -487,6 +488,117 @@ class LinkTests(unittest.TestCase):
             [item] = json.loads(out)["links"]["items"]
             self.assertEqual(item["baseline"]["commit"], c0)
             self.assertEqual(item["passages"][0]["matched"], ["costs $20 per month"])
+
+
+@unittest.skipUnless(LATTICE.is_file(), "doc-lattice is not installed")
+class StaleReviewCostTests(unittest.TestCase):
+    """Bounded work for many stale links that share one downstream document.
+
+    ``github_action.check`` runs ``docprop.py check`` on the checked-out pull
+    request. Each stale edge is expanded by rereading that downstream file,
+    splitting it into passages, and scanning every passage, and by resolving
+    that link's baseline. A pull request can make hundreds of those edges stale
+    with small upstream edits. The check has to finish; its cost must not grow
+    in proportion to the number of stale links or to downstream size times that
+    number. The documented workflow stops at ten minutes, so unbounded growth
+    holds the runner for the whole job.
+    """
+
+    def _review(self, links: int, filler_bytes: int) -> tuple[float, int, str, str]:
+        repo = self._repo(links, filler_bytes)
+        started = time.perf_counter()
+        code, out, err = run_main(
+            "check", "--repo", str(repo), "--format", "json", "--lattice-bin", str(LATTICE))
+        elapsed = time.perf_counter() - started
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        return elapsed, code, out, err
+
+    def _repo(self, links: int, filler_bytes: int) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name).resolve()
+        git(repo, "init", "-q")
+        write(repo / ".doc-lattice.yml", "lattice_format: 2\ndocs_roots: [docs]\n")
+        refs: list[str] = []
+        for index in range(links):
+            name = f"up{index}"
+            write(repo / "docs" / f"{name}.md", f"""
+                ---
+                id: {name}
+                ---
+                # {name}
+
+                Alpha{index} bravo{index} charlie{index} delta{index} echo{index} foxtrot{index} pricing detail.
+                """)
+            refs.append(f"  - ref: {name}\n")
+        unit = "The basic plan costs twenty dollars per month and includes seats.\n\n"
+        body = unit * (filler_bytes // len(unit))
+        quotes = "\n\n".join(
+            f"Alpha{index} bravo{index} charlie{index} delta{index} echo{index} foxtrot{index} "
+            f"still quoted here."
+            for index in range(links))
+        write(repo / "docs" / "down.md",
+              "---\nid: down\nderives_from:\n" + "".join(refs) + "---\n# Downstream\n\n"
+              + quotes + "\n\n" + body)
+        subprocess.run([str(LATTICE), "reconcile", "--all"], cwd=repo, check=True,
+                       capture_output=True, text=True)
+        commit(repo, "Baseline")
+        for index in range(links):
+            path = repo / "docs" / f"up{index}.md"
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    f"Alpha{index} bravo{index} charlie{index}",
+                    f"Zulu{index} yankee{index} xray{index}"),
+                encoding="utf-8")
+        commit(repo, "Small upstream edits")
+        return repo
+
+    def _report(self, code: int, out: str, err: str) -> dict:
+        self.assertEqual(code, docprop.EXIT_FINDINGS, err)
+        report = json.loads(out)
+        self.assertTrue(report["needs_review"])
+        return report
+
+    def _assert_expanded(self, report: dict, links: int) -> None:
+        items = report["links"]["items"]
+        self.assertEqual(len(items), links)
+        self.assertTrue(all(item["state"] == "STALE" for item in items))
+        for item in items:
+            matched = " ".join(span for passage in item["passages"] for span in passage["matched"])
+            self.assertIn("Alpha", matched, item["target_ref"])
+            self.assertEqual(item["downstream"], "down")
+
+    def test_many_stale_links_do_not_multiply_check_time(self) -> None:
+        few, many = 4, 20
+        few_time, few_code, few_out, few_err = self._review(few, 2000)
+        many_time, many_code, many_out, many_err = self._review(many, 2000)
+        self._assert_expanded(self._report(few_code, few_out, few_err), few)
+        self.assertIn(many_code, (docprop.EXIT_CLEAN, docprop.EXIT_FINDINGS, docprop.EXIT_ERROR))
+        self.assertLess(
+            many_time, few_time * 2.3,
+            f"{many} stale links took {many_time:.2f}s against one downstream file; "
+            f"{few} links took {few_time:.2f}s. Review work scaled with the link count "
+            f"({many_time / few_time:.2f}x) instead of staying bounded.")
+
+    def test_large_downstream_is_not_rescanned_for_every_stale_link(self) -> None:
+        links = 6
+        small_one, small_one_code, small_one_out, small_one_err = self._review(1, 2000)
+        small_many, _, _, _ = self._review(links, 2000)
+        large_one, large_one_code, large_one_out, large_one_err = self._review(1, 8_000_000)
+        large_many, large_many_code, _, _ = self._review(links, 8_000_000)
+        self._assert_expanded(self._report(small_one_code, small_one_out, small_one_err), 1)
+        self._assert_expanded(self._report(large_one_code, large_one_out, large_one_err), 1)
+        self.assertIn(large_many_code, (docprop.EXIT_CLEAN, docprop.EXIT_FINDINGS, docprop.EXIT_ERROR))
+        extra_small = small_many - small_one
+        extra_large = large_many - large_one
+        # One lattice load of a big file is paid either way. Growth past that,
+        # relative to the same growth on a tiny file, is the per-link rescan.
+        if extra_large > 0.2 * large_one or extra_small > 0.2 * small_one:
+            self.assertLessEqual(
+                extra_large, extra_small * 1.5,
+                f"Adding {links - 1} stale links cost {extra_large:.2f}s on an 8MB downstream "
+                f"({large_one:.2f}s -> {large_many:.2f}s) but {extra_small:.2f}s on a tiny one "
+                f"({small_one:.2f}s -> {small_many:.2f}s). The large file was scanned again per link.")
 
 
 if __name__ == "__main__":
