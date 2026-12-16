@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -487,6 +488,86 @@ class LinkTests(unittest.TestCase):
             [item] = json.loads(out)["links"]["items"]
             self.assertEqual(item["baseline"]["commit"], c0)
             self.assertEqual(item["passages"][0]["matched"], ["costs $20 per month"])
+
+
+@unittest.skipUnless(LATTICE.is_file(), "doc-lattice is not installed")
+class LeadingBlankStaleCheckTests(unittest.TestCase):
+    """The stale-link check must finish in linear time on leading blank lines.
+
+    ``check`` is what the GitHub Action runs on a pull request. For a whole-file
+    link, that command compares the upstream body after removing leading blank
+    lines. A later line has to change as well: the content hash already ignores
+    leading blank lines, so only real drift makes the link stale and reaches the
+    comparison. Growing the blank run by a constant factor must not multiply the
+    check's runtime by the square of that factor.
+    """
+
+    def _repo(self, blank_lines: int) -> tempfile.TemporaryDirectory:
+        tmp = tempfile.TemporaryDirectory()
+        repo = Path(tmp.name).resolve()
+        git(repo, "init", "-q")
+        write(repo / ".doc-lattice.yml", "lattice_format: 2\ndocs_roots: [docs]\n")
+        write(repo / "docs/spec.md", """
+            ---
+            id: spec
+            ---
+            # Spec
+
+            The basic plan costs $20 per month and includes 3 seats.
+            """)
+        write(repo / "docs/faq.md", """
+            ---
+            id: faq
+            derives_from:
+              - ref: spec
+            ---
+            # FAQ
+
+            The basic plan costs $20 per month with 3 seats.
+            """)
+        subprocess.run([str(LATTICE), "reconcile", "--all"], cwd=repo, check=True,
+                       capture_output=True, text=True)
+        commit(repo, "Baseline")
+        spec = repo / "docs/spec.md"
+        prefix, heading, rest = spec.read_text(encoding="utf-8").partition("# Spec\n")
+        self.assertTrue(heading)
+        body = ("\n" * blank_lines) + heading + rest.replace("$20", "$25", 1)
+        spec.write_text(prefix + body, encoding="utf-8")
+        commit(repo, "Update the upstream body")
+        return tmp
+
+    def _check(self, repo: Path) -> tuple[float, int, dict]:
+        started = time.perf_counter()
+        code, out, err = run_main("check", "--repo", str(repo), "--format", "json")
+        elapsed = time.perf_counter() - started
+        self.assertNotEqual(code, docprop.EXIT_ERROR, err)
+        return elapsed, code, json.loads(out)
+
+    def _stale_item(self, report: dict) -> dict:
+        [item] = [item for item in report["links"]["items"] if item["target_ref"] == "spec"]
+        self.assertEqual(item["state"], "STALE")
+        return item
+
+    def test_check_time_stays_linear_as_leading_blank_lines_grow(self) -> None:
+        growth = 4
+        small_n = 100_000
+        small_repo = self._repo(small_n)
+        large_repo = self._repo(small_n * growth)
+        self.addCleanup(small_repo.cleanup)
+        self.addCleanup(large_repo.cleanup)
+        small_s, small_code, small_report = self._check(Path(small_repo.name))
+        large_s, large_code, large_report = self._check(Path(large_repo.name))
+        for code, report in ((small_code, small_report), (large_code, large_report)):
+            self.assertEqual(code, docprop.EXIT_FINDINGS)
+            item = self._stale_item(report)
+            self.assertIsInstance(item.get("baseline"), dict)
+            self.assertTrue(item["baseline"].get("commit"))
+        ratio = large_s / small_s
+        self.assertLess(
+            ratio, 3,
+            f"check took {ratio:.2f}x longer for {growth}x leading blank lines "
+            f"({small_s:.2f}s then {large_s:.2f}s)",
+        )
 
 
 if __name__ == "__main__":
