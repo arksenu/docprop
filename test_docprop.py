@@ -8,11 +8,14 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -487,6 +490,92 @@ class LinkTests(unittest.TestCase):
             [item] = json.loads(out)["links"]["items"]
             self.assertEqual(item["baseline"]["commit"], c0)
             self.assertEqual(item["passages"][0]["matched"], ["costs $20 per month"])
+
+
+class StaleLinkMatchingCostTests(unittest.TestCase):
+    """The pull-request check must finish in time proportional to the documents.
+
+    ``github_action.py check`` runs ``docprop.py check`` with no timeout. A short
+    upstream edit that drops a line of distinct numbers, and a downstream passage
+    that repeats each number with an ordinary word between it and the next, makes
+    every number its own span. Comparing each new span with every span already
+    stored keeps the runner busy until the workflow timeout kills the job.
+    """
+
+    def _repo(self, count: int) -> tempfile.TemporaryDirectory:
+        tmp = tempfile.TemporaryDirectory()
+        repo = Path(tmp.name)
+        git(repo, "init", "-q")
+        removed = " ".join(f"n{index:06d}" for index in range(count))
+        downstream = " ".join(f"n{index:06d} word" for index in range(count))
+        write(repo / ".doc-lattice.yml", "lattice_format: 2\ndocs_roots: [docs]\n")
+        write(repo / "docs/upstream.md", f"---\nid: upstream\n---\n# Upstream\n\n{removed}\n")
+        write(
+            repo / "docs/downstream.md",
+            "---\nid: downstream\nderives_from:\n  - ref: upstream\n---\n"
+            f"# Downstream\n\n{downstream}\n",
+        )
+        subprocess.run(
+            [str(LATTICE), "reconcile", "--all"],
+            cwd=repo, check=True, capture_output=True, text=True,
+        )
+        commit(repo, "Record the link against the numbered line")
+        write(repo / "docs/upstream.md", "---\nid: upstream\n---\n# Upstream\n\nreplaced text here now\n")
+        commit(repo, "Replace the numbered line")
+        return tmp
+
+    def _action_check(self, repo: Path) -> tuple[float, dict]:
+        work = tempfile.TemporaryDirectory()
+        root = Path(work.name)
+        env = os.environ.copy()
+        env.update({
+            "RUNNER_TEMP": str(root),
+            "GITHUB_OUTPUT": str(root / "output"),
+            "GITHUB_STEP_SUMMARY": str(root / "summary.md"),
+        })
+        script = Path(__file__).resolve().parent / "github_action.py"
+        started = time.perf_counter()
+        result = subprocess.run(
+            [sys.executable, "-B", str(script), "check", str(repo)],
+            env=env, capture_output=True, text=True,
+        )
+        elapsed = time.perf_counter() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = dict(
+            line.split("=", 1) for line in Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+        )
+        self.assertEqual(outputs.get("exit-code"), "1", result.stderr or result.stdout)
+        report = json.loads(Path(outputs["report-path"]).read_text(encoding="utf-8"))
+        work.cleanup()
+        return elapsed, report
+
+    def test_removed_numbers_do_not_stall_pull_request_check(self) -> None:
+        small_count, large_count = 4_000, 32_000
+        small_dir, large_dir = self._repo(small_count), self._repo(large_count)
+        try:
+            small_time, small_report = self._action_check(Path(small_dir.name))
+            large_time, large_report = self._action_check(Path(large_dir.name))
+        finally:
+            small_dir.cleanup()
+            large_dir.cleanup()
+        for report in (small_report, large_report):
+            [item] = report["links"]["items"]
+            self.assertEqual(item["state"], "STALE")
+            self.assertEqual((item["downstream"], item["target_ref"]), ("downstream", "upstream"))
+            self.assertTrue(item["baseline"])
+            self.assertEqual(item["passages_total"], 1)
+            matched = item["passages"][0]["matched"]
+            self.assertTrue(matched)
+            self.assertTrue(any(any(ch.isdigit() for ch in span) for span in matched), matched)
+        # Eight times as many separate spans. The check has a fixed doc-lattice
+        # cost, so a single pass over the passage stays well under 2.5x. Walking
+        # the stored spans from the start for every new span does not.
+        self.assertLess(
+            large_time,
+            small_time * 2.5,
+            f"{large_count} spans took {large_time:.2f}s after {small_count} spans took "
+            f"{small_time:.2f}s ({large_time / small_time:.2f}x)",
+        )
 
 
 if __name__ == "__main__":
